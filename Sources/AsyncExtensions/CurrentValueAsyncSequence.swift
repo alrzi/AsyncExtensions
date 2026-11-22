@@ -4,7 +4,14 @@
 import Foundation
 
 @dynamicMemberLookup
-public final actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: Sendable {
+public actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: Sendable {
+    private struct Subscription: Sendable {
+        let yield: @Sendable (Value) -> Void
+        let finish: @Sendable () -> Void
+    }
+
+    private var subscriptions: [UUID: Subscription] = [:]
+
     public typealias Element = Value
 
     public init(_ value: Value) {
@@ -12,29 +19,38 @@ public final actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: 
     }
 
     deinit {
-        continuations.values.forEach { $0.finish() }
-        continuations.removeAll()
+        subscriptions.values.forEach { $0.finish() }
     }
 
     public private(set) var value: Value {
-        didSet { continuations.values.forEach { $0.yield(value) } }
+        didSet { subscriptions.values.forEach { $0.yield(value) } }
     }
 
     public subscript<T>(dynamicMember keyPath: KeyPath<Value, T>) -> T {
         self.value[keyPath: keyPath]
     }
 
-    private var continuations = [UUID: AsyncStream<Element>.Continuation]()
-
     public nonisolated func makeAsyncIterator() -> AsyncStream<Value>.Iterator {
-        let id = UUID()
-        let stream = AsyncStream<Element> { [weak self] continuation in
-            Task { [self] in await self?.add(id, continuation) }
-            continuation.onTermination = { [self] _ in
-                Task { [self] in await self?.remove(id) }
-            }
+        AsyncStream<Value> { continuation in
+            Task { await self.subscribe(continuation) { .some($0) } }
+        }.makeAsyncIterator()
+    }
+
+    /// Registers a subscriber and replays the current value in the same actor turn.
+    public func stream(
+        bufferingPolicy: AsyncStream<Value>.Continuation.BufferingPolicy = .unbounded
+    ) -> AsyncStream<Value> {
+        stream(bufferingPolicy: bufferingPolicy) { .some($0) }
+    }
+
+    /// Applies the transform before buffering, so omitted values do not displace pending ones.
+    public func stream<Output: Sendable>(
+        bufferingPolicy: AsyncStream<Output>.Continuation.BufferingPolicy,
+        compactMap transform: @escaping @Sendable (Value) -> Output?
+    ) -> AsyncStream<Output> {
+        AsyncStream(bufferingPolicy: bufferingPolicy) { continuation in
+            subscribe(continuation, compactMap: transform)
         }
-        return stream.makeAsyncIterator()
     }
 
     public func setValue(_ value: Value) {
@@ -48,13 +64,27 @@ public final actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: 
         return try operation(&value)
     }
 
-    private func add(_ id: UUID, _ continuation: AsyncStream<Element>.Continuation) {
-        continuations[id] = continuation
-        continuation.yield(value)
+    private func subscribe<Output: Sendable>(
+        _ continuation: AsyncStream<Output>.Continuation,
+        compactMap transform: @escaping @Sendable (Value) -> Output?
+    ) {
+        let id = UUID()
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.remove(id) }
+        }
+        if let initial = transform(value), case .terminated = continuation.yield(initial) {
+            return
+        }
+        subscriptions[id] = Subscription(
+            yield: { value in
+                if let output = transform(value) { continuation.yield(output) }
+            },
+            finish: { continuation.finish() }
+        )
     }
 
     private func remove(_ id: UUID) {
-        continuations[id] = nil
+        subscriptions[id] = nil
     }
 }
 
@@ -63,6 +93,12 @@ public struct CurrentValueAsyncSequenceReadOnly<Value>: AsyncSequence where Valu
 
     init(_ source: CurrentValueAsyncSequence<Value>) {
         self.source = source
+    }
+
+    public func stream(
+        bufferingPolicy: AsyncStream<Value>.Continuation.BufferingPolicy = .unbounded
+    ) async -> AsyncStream<Value> {
+        await source.stream(bufferingPolicy: bufferingPolicy)
     }
 
     public func makeAsyncIterator() -> AsyncStream<Value>.Iterator {

@@ -7,7 +7,7 @@
 
 import Foundation
 
-public final actor PassthroughAsyncSequence<Value>: AsyncSequence where Value: Sendable {
+public actor PassthroughAsyncSequence<Value>: AsyncSequence where Value: Sendable {
     public typealias Element = Value
 
     private var continuations = [UUID: AsyncStream<Element>.Continuation]()
@@ -21,9 +21,12 @@ public final actor PassthroughAsyncSequence<Value>: AsyncSequence where Value: S
     public nonisolated func makeAsyncIterator() -> AsyncStream<Value>.Iterator {
         let id = UUID()
         return AsyncStream<Value> { continuation in
-            Task { await self.add(id, continuation) }
-            continuation.onTermination = { _ in
-                Task { await self.remove(id) }
+            let registration = Task { await self.add(id, continuation) }
+            continuation.onTermination = { [weak self] _ in
+                Task {
+                    await registration.value
+                    await self?.remove(id)
+                }
             }
         }.makeAsyncIterator()
     }
