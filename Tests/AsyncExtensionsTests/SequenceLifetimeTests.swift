@@ -98,6 +98,90 @@ struct SequenceLifetimeTests {
         try #require(await eventually { reference == nil })
         #expect(await consumer.value == 42)
     }
+
+    @Test
+    func `dropping an erased iterator releases a superseded buffered value`() async throws {
+        let source = CurrentValueAsyncSequence<Token?>(nil)
+        weak var reference: Token?
+        do {
+            var iterator = source.readOnly().eraseToAnyAsyncSequence().makeAsyncIterator()
+            guard case .some(.none) = try await iterator.next() else {
+                Issue.record("Expected the initial nil value")
+                return
+            }
+
+            do {
+                let value = Token()
+                reference = value
+                await source.setValue(value)
+            }
+            await source.setValue(nil)
+            withExtendedLifetime(iterator) { #expect(reference != nil) }
+        }
+
+        #expect(try await eventually { reference == nil })
+        #expect(await source.value == nil)
+    }
+
+    @Test
+    func `dropping a passthrough iterator releases unread values while the source stays active`() async throws {
+        let source = PassthroughAsyncSequence<Token?>()
+        weak var reference: Token?
+        do {
+            var iterator = source.makeAsyncIterator()
+            let handshake = Task {
+                while !Task.isCancelled {
+                    await source.send(nil)
+                    try await Task.sleep(nanoseconds: 1_000_000)
+                }
+            }
+            defer { handshake.cancel() }
+            guard case .some(.none) = await iterator.next() else {
+                Issue.record("Expected a registration acknowledgement")
+                return
+            }
+            handshake.cancel()
+            _ = await handshake.result
+
+            do {
+                let value = Token()
+                reference = value
+                await source.send(value)
+            }
+            withExtendedLifetime(iterator) { #expect(reference != nil) }
+        }
+
+        #expect(try await eventually { reference == nil })
+        await source.finish()
+    }
+
+    @Test
+    func `dropping a restarting stream during backoff releases its error handler`() async throws {
+        let (failures, signal) = AsyncStream<Void>.makeStream()
+        weak var reference: Token?
+        do {
+            let stream: AsyncStream<Int>
+            do {
+                let token = Token()
+                reference = token
+                stream = .restartingAfterFailure(
+                    makeStream: {
+                        AsyncThrowingStream { $0.finish(throwing: Disconnected()) }
+                    },
+                    retryDelay: 60_000_000_000
+                ) { _ in
+                    _ = withExtendedLifetime(token) { signal.yield(()) }
+                }
+            }
+            var errors = failures.makeAsyncIterator()
+            _ = await errors.next()
+            withExtendedLifetime(stream) { #expect(reference != nil) }
+        }
+
+        #expect(try await eventually { reference == nil })
+    }
+
+    private struct Disconnected: Error {}
 }
 
 private final class Token: Sendable {
