@@ -6,7 +6,7 @@ import Foundation
 @dynamicMemberLookup
 public actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: Sendable {
     private struct Subscription: Sendable {
-        let yield: @Sendable (Value) -> Void
+        let yield: @Sendable (Value, Value) -> Void
         let finish: @Sendable () -> Void
     }
 
@@ -23,7 +23,7 @@ public actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: Sendab
     }
 
     public private(set) var value: Value {
-        didSet { subscriptions.values.forEach { $0.yield(value) } }
+        didSet { subscriptions.values.forEach { $0.yield(oldValue, value) } }
     }
 
     public subscript<T>(dynamicMember keyPath: KeyPath<Value, T>) -> T {
@@ -53,6 +53,20 @@ public actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: Sendab
         }
     }
 
+    /// Each iterator receives the current property and then consecutive changes to it.
+    /// Filtering happens before buffering. Other properties do not trigger an update.
+    public nonisolated func observe<Output: Equatable & Sendable>(
+        _ keyPath: KeyPath<Value, Output> & Sendable
+    ) -> CurrentValueObservation<Output> {
+        CurrentValueObservation { continuation in
+            await self.subscribe(
+                continuation,
+                when: { $0[keyPath: keyPath] != $1[keyPath: keyPath] },
+                compactMap: { .some($0[keyPath: keyPath]) }
+            )
+        }
+    }
+
     public func setValue(_ value: Value) {
         self.value = value
     }
@@ -66,6 +80,7 @@ public actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: Sendab
 
     private func subscribe<Output: Sendable>(
         _ continuation: AsyncStream<Output>.Continuation,
+        when shouldPublish: @escaping @Sendable (Value, Value) -> Bool = { _, _ in true },
         compactMap transform: @escaping @Sendable (Value) -> Output?
     ) {
         let id = UUID()
@@ -76,8 +91,10 @@ public actor CurrentValueAsyncSequence<Value>: AsyncSequence where Value: Sendab
             return
         }
         subscriptions[id] = Subscription(
-            yield: { value in
-                if let output = transform(value) { continuation.yield(output) }
+            yield: { previous, current in
+                if shouldPublish(previous, current), let output = transform(current) {
+                    continuation.yield(output)
+                }
             },
             finish: { continuation.finish() }
         )
@@ -99,6 +116,12 @@ public struct CurrentValueAsyncSequenceReadOnly<Value>: AsyncSequence where Valu
         bufferingPolicy: AsyncStream<Value>.Continuation.BufferingPolicy = .unbounded
     ) async -> AsyncStream<Value> {
         await source.stream(bufferingPolicy: bufferingPolicy)
+    }
+
+    public func observe<Output: Equatable & Sendable>(
+        _ keyPath: KeyPath<Value, Output> & Sendable
+    ) -> CurrentValueObservation<Output> {
+        source.observe(keyPath)
     }
 
     public func makeAsyncIterator() -> AsyncStream<Value>.Iterator {
